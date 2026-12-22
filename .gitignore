@@ -1,2 +1,15 @@
+# Downloaded media & local FFmpeg
 /audio
 /videos
+/bin
+
+# Login cookies are credentials: never commit them
+*cookies*.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
