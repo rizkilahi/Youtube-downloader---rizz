@@ -18,10 +18,13 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo [INFO] Checking Python dependencies...
-python -m pip install -r requirements.txt --quiet
+python -m pip install -r requirements.txt --quiet --disable-pip-version-check
+if %ERRORLEVEL% NEQ 0 (
+    echo [WARN] Could not install/upgrade dependencies. Trying to start anyway...
+)
 
 echo.
-echo [INFO] Starting web server & opening browser...
+echo [INFO] Starting web server ^& opening browser...
 echo.
 
 python app.py

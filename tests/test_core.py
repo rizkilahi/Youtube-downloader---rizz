@@ -127,7 +127,7 @@ def test_extract_info_playlist_filters_and_uses_flat_mode(monkeypatch):
     FakeYDL.result = {
         "_type": "playlist", "title": "PL", "uploader": "Chan",
         "entries": [
-            {"id": "a1", "title": "One", "duration": 60, "url": "a1",
+            {"_type": "url", "ie_key": "Youtube", "id": "a1", "title": "One", "duration": 60, "url": "a1",
              "thumbnails": [{"url": "s.jpg"}, {"url": "l.jpg"}]},
             None,
             {"id": "p", "title": "[Private video]"},
@@ -145,7 +145,142 @@ def test_extract_info_playlist_filters_and_uses_flat_mode(monkeypatch):
     assert first["url"] == "https://www.youtube.com/watch?v=a1"
     assert first["thumbnail"] == "l.jpg"
     assert second["index"] == 5 and second["duration"] == 0
+    assert first["playlist_item"] is None and second["playlist_item"] is None
     assert info.duration == 60
+
+
+def test_extract_info_carousel_uses_parent_url_and_index(monkeypatch):
+    """Regression: entries without their own page got a made-up youtube.com URL."""
+    post = "https://www.instagram.com/p/ABC/"
+    FakeYDL.result = {
+        "_type": "playlist", "title": "Post by someone", "extractor_key": "Instagram",
+        "webpage_url": post,
+        "entries": [
+            # full entries: "url" is a direct media file, which expires and must not be used
+            {"id": "111", "title": "Video 1", "url": "https://scontent.cdninstagram.com/v.mp4"},
+            {"id": "222"},  # no title: gets a numbered fallback instead of being dropped
+        ],
+    }
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", FakeYDL)
+    info = core.extract_info(post)
+    first, second = info.entries
+    assert (first["url"], first["playlist_item"]) == (post, 1)
+    assert (second["url"], second["playlist_item"]) == (post, 2)
+    assert second["title"] == "Post by someone #2"
+    assert "youtube" not in first["url"]
+
+
+def test_extract_info_carousel_entries_pointing_at_the_post(monkeypatch):
+    """Real Instagram carousels give every item the post URL as its webpage_url."""
+    post = "https://www.instagram.com/p/BQ0eAlwhDrw/"
+    FakeYDL.result = {
+        "_type": "playlist", "title": "Post by instagram", "extractor_key": "Instagram",
+        "webpage_url": post,
+        "entries": [{"id": str(n), "title": f"Video {n}", "webpage_url": post} for n in (1, 2, 3)],
+    }
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", FakeYDL)
+    info = core.extract_info("https://instagram.com/p/BQ0eAlwhDrw/?igsh=abc")
+    assert [(e["url"], e["playlist_item"]) for e in info.entries] == [(post, 1), (post, 2), (post, 3)]
+
+
+def test_extract_info_flat_url_entry_from_other_site(monkeypatch):
+    FakeYDL.result = {
+        "_type": "playlist", "title": "Profile", "extractor_key": "TikTokUser",
+        "entries": [{"_type": "url", "ie_key": "TikTok", "id": "9",
+                     "url": "https://www.tiktok.com/@u/video/9", "title": "Clip"}],
+    }
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", FakeYDL)
+    (entry,) = core.extract_info("https://www.tiktok.com/@u").entries
+    assert entry["url"] == "https://www.tiktok.com/@u/video/9" and entry["playlist_item"] is None
+
+
+# --- cookies ------------------------------------------------------------------
+
+def test_cookie_options(media_dirs, tmp_path, monkeypatch):
+    assert core.cookie_options(None) == {}
+    assert core.cookie_options("Firefox") == {"cookiesfrombrowser": ("firefox",)}
+    jar = tmp_path / "cookies.txt"
+    jar.write_text("# Netscape HTTP Cookie File\n")
+    monkeypatch.setattr(core, "COOKIES_FILE", jar)
+    assert core.cookie_options("file") == {"cookiefile": str(jar)}
+    assert core.cookie_options(str(jar)) == {"cookiefile": str(jar)}
+    with pytest.raises(ValueError, match="not found"):
+        core.cookie_options(str(tmp_path / "missing.txt"))
+
+
+def test_cookies_are_passed_to_yt_dlp(monkeypatch):
+    FakeYDL.result = {"title": "x", "formats": []}
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", FakeYDL)
+    core.extract_info("https://www.instagram.com/reel/x/", cookies="firefox")
+    assert FakeYDL.last_opts["cookiesfrombrowser"] == ("firefox",)
+
+
+def test_login_error_gets_hint(monkeypatch):
+    FakeYDL.result = None
+
+    class LoginWall(FakeYDL):
+        def extract_info(self, url, download=False):
+            FakeYDL.last_opts["logger"].error(
+                "ERROR: [Instagram] x: Requested content is not available, rate-limit reached "
+                "or login required. Use --cookies-from-browser or --cookies")
+            return None
+
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", LoginWall)
+    with pytest.raises(ValueError) as exc:
+        core.extract_info("https://www.instagram.com/reel/x/")
+    assert "login required" in str(exc.value) and "Cookies" in str(exc.value)
+    # With cookies already in use the hint would be noise.
+    with pytest.raises(ValueError) as exc:
+        core.extract_info("https://www.instagram.com/reel/x/", cookies="firefox")
+    assert core.LOGIN_HINT not in str(exc.value)
+
+
+def test_cookie_load_error_is_reported(media_dirs, monkeypatch):
+    class Locked(FakeYDL):
+        def __init__(self, opts):
+            try:
+                raise PermissionError("database is locked")
+            except PermissionError:
+                raise core.CookieLoadError("failed to load cookies")
+
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", Locked)
+    monkeypatch.setattr(core, "ensure_ffmpeg", lambda: "ffmpeg")
+    with pytest.raises(RuntimeError, match="Close the browser"):
+        core.perform_download(DownloadOptions(url="u", cookies="chrome"))
+    with pytest.raises(ValueError, match="Close the browser"):
+        core.extract_info("u", cookies="chrome")
+
+
+def test_cookie_failure_reported_as_download_error(media_dirs, monkeypatch):
+    """yt-dlp without ignoreerrors wraps cookie failures in a DownloadError."""
+    class Encrypted(FakeYDL):
+        def extract_info(self, url, download=False):
+            raise core.DownloadError("ERROR: ERROR: Failed to decrypt with DPAPI. See ...")
+
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", Encrypted)
+    monkeypatch.setattr(core, "ensure_ffmpeg", lambda: "ffmpeg")
+    with pytest.raises(RuntimeError) as exc:
+        core.perform_download(DownloadOptions(url="u", cookies="chrome"))
+    msg = str(exc.value)
+    assert msg.startswith("Could not read cookies from 'chrome': Failed to decrypt")
+    assert "Firefox" in msg and "ERROR:" not in msg
+
+
+def test_playlist_item_download(media_dirs, monkeypatch):
+    _, videos = media_dirs
+
+    class Carousel(FakeYDL):
+        def extract_info(self, url, download=False):
+            out = videos / "Video_2_1080p.mp4"
+            out.write_bytes(b"x" * 2048)
+            return {"_type": "playlist", "entries": [
+                {"title": "Video 2", "requested_downloads": [{"filepath": str(out)}]}]}
+
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", Carousel)
+    monkeypatch.setattr(core, "ensure_ffmpeg", lambda: "ffmpeg")
+    path = core.perform_download(DownloadOptions(url="https://www.instagram.com/p/ABC/", playlist_item=2))
+    assert path.name == "Video_2_1080p.mp4"
+    assert FakeYDL.last_opts["playlist_items"] == "2" and FakeYDL.last_opts["noplaylist"] is False
 
 
 def test_extract_info_failure_raises(monkeypatch):
@@ -253,3 +388,40 @@ def test_list_downloaded_media(media_dirs):
     assert by_name["track.m4a"]["media_rel"] == "My_Playlist/track.m4a"
     assert by_name["clip.mp4"]["media_type"] == "video"
     assert by_name["song_mp3.mp3"]["folder"] is None
+
+
+# --- retry fallbacks ----------------------------------------------------------
+
+def test_fallbacks_chain_subtitles_then_format(media_dirs, monkeypatch):
+    """A subtitle failure followed by a format failure must try both fallbacks."""
+    _, videos = media_dirs
+    calls = []
+
+    class Flaky(FakeYDL):
+        def __init__(self, opts):
+            self.opts = opts
+
+        def extract_info(self, url, download=False):
+            calls.append((self.opts["format"], bool(self.opts.get("writesubtitles"))))
+            if len(calls) == 1:
+                raise core.DownloadError("ERROR: Unable to download video subtitles: HTTP 429")
+            if len(calls) == 2:
+                raise core.DownloadError("ERROR: Requested format is not available")
+            out = videos / "Clip_720p.mp4"
+            out.write_bytes(b"x" * 2048)
+            return {"title": "Clip", "requested_downloads": [{"filepath": str(out)}]}
+
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", Flaky)
+    monkeypatch.setattr(core, "ensure_ffmpeg", lambda: "ffmpeg")
+    path = core.perform_download(DownloadOptions(url="u", resolution="720p", subtitles=True))
+    assert path.name == "Clip_720p.mp4"
+    assert calls[0][1] is True and calls[1][1] is False
+    assert calls[2] == (core.FALLBACK_VIDEO_FORMAT, False)
+
+
+def test_fallback_not_repeated():
+    opts = {"format": core.FALLBACK_VIDEO_FORMAT, "postprocessors": []}
+    # "auto" already uses the fallback format: retrying would only repeat the same failure.
+    assert core._fallback_opts(opts, "requested format is not available", is_audio=False) is None
+    assert core._fallback_opts({"format": "x"}, "format", is_audio=True) is None
+    assert core._fallback_opts({"format": "x"}, "video unavailable", is_audio=False) is None

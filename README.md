@@ -1,6 +1,6 @@
 # 🎬 YouTube Downloader Pro
 
-A modern, fast, and feature-rich YouTube Downloader powered by **`yt-dlp`** and **FFmpeg**. Features both an interactive **Terminal CLI** and a sleek **Web UI Dashboard** with real-time download progress tracking.
+A modern, fast, and feature-rich video & audio downloader powered by **`yt-dlp`** and **FFmpeg**: YouTube, Instagram, Facebook, TikTok, X/Twitter, Vimeo and [1000+ other sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). Features both an interactive **Terminal CLI** and a sleek **Web UI Dashboard** with real-time download progress tracking.
 
 ---
 
@@ -12,9 +12,11 @@ A modern, fast, and feature-rich YouTube Downloader powered by **`yt-dlp`** and 
 - **Video & Audio**:
   - 2160p, 1440p, 1080p, 720p, 480p, 360p or auto, merged to MP4 via FFmpeg.
   - Audio extraction to MP3 (192 kbps), M4A (AAC), Opus, WAV or FLAC.
-- **Playlists & Shorts**:
+- **Playlists, Shorts & multi-video posts**:
   - Download complete playlists or pick individual videos (web checkboxes, or `--items 1,3,5-7`).
+  - Instagram / Facebook carousels work the same way: each item is fetched by its position in the post.
   - Playlists automatically organized into dedicated named folders.
+- **Login cookies** for Instagram, private or members-only media (see below).
 - **Time Clipping / Trimming**:
   - Download only a section (e.g. `00:01:30` to `00:03:00`). Either bound may be left empty: "from 1:30 to the end" or "from the start to 0:45".
 - **Subtitles**: fetch and embed English / auto-generated subtitles (a subtitle failure never blocks the video).
@@ -70,7 +72,29 @@ python yt_cli_downloader.py "https://www.youtube.com/playlist?list=..." --audio 
 | `--web` | Launch the Web UI |
 | `--update` | Upgrade yt-dlp and exit |
 
-Run `--update` whenever YouTube downloads start failing; most breakages are fixed by a newer yt-dlp.
+| `--cookies-from-browser B` | Use the login of a browser (`firefox`, `edge`, `chrome`, …) |
+| `--cookies FILE` | Use a Netscape-format `cookies.txt` instead |
+
+Run `--update` whenever downloads start failing; most breakages are fixed by a newer yt-dlp.
+
+---
+
+## 🔑 Instagram, private posts & login cookies
+
+Public YouTube, TikTok and Facebook videos need no login. Instagram (often), private posts and
+members-only media need the cookies of a browser where you are logged in to that site.
+In the Web UI pick it under **Login** below the link field; in the CLI use
+`--cookies-from-browser firefox` (interactive mode offers it automatically when a site asks for a login).
+
+| Source | Notes on Windows |
+| --- | --- |
+| **Firefox** | Most reliable: works while Firefox is open. |
+| Edge, Brave, Opera… | Close the browser completely first; it locks its cookie database while running. |
+| Chrome | Usually fails: Chrome 127+ encrypts cookies so other programs cannot read them. |
+| `cookies.txt` | Export with a "Get cookies.txt" browser extension and save it as `cookies.txt` in the app folder (pick *cookies.txt · app folder*), or pass any path with `--cookies`. |
+
+Cookies are your logged-in session: `cookies.txt` is git-ignored, never share it.
+The cookie choice is only used locally by yt-dlp to talk to the site you are downloading from.
 
 ---
 
@@ -79,8 +103,8 @@ Run `--update` whenever YouTube downloads start failing; most breakages are fixe
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/system` | FFmpeg / yt-dlp status and supported options |
-| `POST /api/info` | Inspect a video or playlist URL |
-| `POST /api/download` | Queue one or more downloads (validated: mode, resolution, format, time range) |
+| `POST /api/info` | Inspect a video or playlist URL (`cookies`: a browser name or `file`) |
+| `POST /api/download` | Queue one or more downloads (validated: mode, resolution, format, time range, cookies, `playlist_item`) |
 | `GET /api/jobs` | Current queue |
 | `POST /api/jobs/{id}/cancel` | Cancel a queued or running download |
 | `DELETE /api/jobs` | Clear finished / failed / cancelled jobs |

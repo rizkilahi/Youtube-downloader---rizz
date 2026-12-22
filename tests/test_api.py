@@ -58,7 +58,7 @@ def test_no_wildcard_cors(client):
 
 
 def test_info_success(client, monkeypatch):
-    monkeypatch.setattr(core, "extract_info", lambda url: MediaInfo(
+    monkeypatch.setattr(core, "extract_info", lambda url, **kw: MediaInfo(
         url=url, title="T", thumbnail="", uploader="U", duration=5, duration_str="00:05",
         views=1, available_resolutions=["auto"]))
     r = client.post("/api/info", json={"url": "https://youtu.be/x"})
@@ -67,7 +67,7 @@ def test_info_success(client, monkeypatch):
 
 
 def test_info_error_and_empty(client, monkeypatch):
-    def boom(url):
+    def boom(url, **kw):
         raise ValueError("Video unavailable")
     monkeypatch.setattr(core, "extract_info", boom)
     assert client.post("/api/info", json={"url": "https://youtu.be/x"}).json() == {
@@ -224,3 +224,69 @@ def test_open_folder_guarded(client, media_dirs):
     assert client.post("/api/open-folder", json={"type": "audio", "folder": "../.."}).status_code == 403
     assert client.post("/api/open-folder", json={"type": "audio", "folder": "C:/Windows"}).status_code == 403
     assert client.post("/api/open-folder", json={"type": "exe"}).status_code == 422
+
+
+def test_progress_broadcasts_are_throttled(client, monkeypatch):
+    sent = []
+    monkeypatch.setattr(app_module.ConnectionManager, "broadcast_sync",
+                        staticmethod(lambda msg: sent.append(msg)))
+
+    def chatty(options, progress_callback=None, job_id="", cancel_event=None):
+        for i in range(100):
+            progress_callback(DownloadProgress(job_id, "T", "downloading", percent=i))
+        progress_callback(DownloadProgress(job_id, "T", "processing", percent=100))
+        return core.VIDEOS_DIR / "v.mp4"
+
+    monkeypatch.setattr(core, "perform_download", chatty)
+    job_id = client.post("/api/download", json={"items": [{"url": "https://youtu.be/x"}]}).json()["job_ids"][0]
+    assert wait_for(lambda: job_status(client, job_id) == "finished")
+    progress = [m["job"]["status"] for m in sent if m["type"] == "progress"]
+    assert progress[0] == "downloading" and progress[-1] == "processing"
+    assert len(progress) < 10  # 100 hooks in a burst collapse to a handful of messages
+
+
+def test_finished_jobs_are_pruned(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_FINISHED_JOBS", 3)
+    for i in range(5):
+        app_module.jobs[f"old{i}"] = {"id": f"old{i}", "status": "finished", "finished_at": i}
+    app_module.jobs["live"] = {"id": "live", "status": "downloading", "finished_at": None}
+    monkeypatch.setattr(core, "perform_download", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    client.post("/api/download", json={"items": [{"url": "https://youtu.be/x"}]})
+    ids = set(app_module.jobs)
+    assert {"old0", "old1"}.isdisjoint(ids)
+    assert {"old2", "old3", "old4", "live"} <= ids
+
+
+def test_cookies_validated_and_forwarded(client, monkeypatch):
+    seen = {}
+
+    def fake_info(url, cookies=None, **kw):
+        seen["cookies"] = cookies
+        return MediaInfo(url=url, title="T", thumbnail="", uploader="U", duration=1,
+                         duration_str="00:01", views=None)
+
+    monkeypatch.setattr(core, "extract_info", fake_info)
+    r = client.post("/api/info", json={"url": "https://www.instagram.com/reel/x/", "cookies": "Firefox"})
+    assert r.json()["success"] and seen["cookies"] == "firefox"
+    # Arbitrary paths are refused: the web UI must not make the server read any file.
+    assert client.post("/api/info", json={"url": "https://x.y/", "cookies": "C:/secret.txt"}).status_code == 422
+    bad = {"url": "https://x.y/", "cookies": "../cookies.txt"}
+    assert client.post("/api/download", json={"items": [bad]}).status_code == 422
+    assert client.post("/api/download", json={"items": [{"url": "https://x.y/", "playlist_item": 0}]}).status_code == 422
+    system = client.get("/api/system").json()
+    assert system["options"]["cookie_browsers"][0] == "firefox"
+    assert "present" in system["cookies_file"]
+
+
+def test_download_forwards_playlist_item_and_cookies(client, monkeypatch):
+    got = {}
+
+    def fake_download(options, **kw):
+        got["o"] = options
+        return core.VIDEOS_DIR / "v.mp4"
+
+    monkeypatch.setattr(core, "perform_download", fake_download)
+    job_id = client.post("/api/download", json={"items": [{
+        "url": "https://www.instagram.com/p/ABC/", "playlist_item": 2, "cookies": "file"}]}).json()["job_ids"][0]
+    assert wait_for(lambda: job_status(client, job_id) == "finished")
+    assert got["o"].playlist_item == 2 and got["o"].cookies == "file"

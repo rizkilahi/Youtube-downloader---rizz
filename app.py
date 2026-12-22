@@ -36,6 +36,9 @@ INDEX_HTML = TEMPLATES_DIR / "index.html"
 ACTIVE_STATUSES = {"queued", "downloading", "processing"}
 TERMINAL_STATUSES = {"finished", "error", "cancelled"}
 
+PROGRESS_INTERVAL = 0.25  # seconds between progress broadcasts per job (status changes go out at once)
+MAX_FINISHED_JOBS = 200   # oldest finished/failed jobs beyond this are forgotten
+
 executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dl_worker")
 jobs_lock = threading.Lock()
 jobs: Dict[str, Dict[str, Any]] = {}
@@ -91,8 +94,22 @@ class ConnectionManager:
 # Request schemas
 # ---------------------------------------------------------------------------
 
+def check_cookie_source(v: Optional[str]) -> Optional[str]:
+    # Only named sources: the web UI must never make the server read an arbitrary file.
+    v = (v or "").strip().lower() or None
+    if v is not None and v not in core.COOKIE_SOURCES:
+        raise ValueError(f"Cookies must be one of {', '.join(core.COOKIE_SOURCES)}")
+    return v
+
+
 class UrlRequest(BaseModel):
     url: str
+    cookies: Optional[str] = None
+
+    @field_validator("cookies")
+    @classmethod
+    def _check_cookies(cls, v: Optional[str]) -> Optional[str]:
+        return check_cookie_source(v)
 
 
 class DownloadItem(BaseModel):
@@ -106,6 +123,13 @@ class DownloadItem(BaseModel):
     subtitles: bool = False
     subtitle_lang: str = "en"
     playlist_folder: Optional[str] = None
+    playlist_item: Optional[int] = Field(default=None, ge=1)
+    cookies: Optional[str] = None
+
+    @field_validator("cookies")
+    @classmethod
+    def _check_cookies(cls, v: Optional[str]) -> Optional[str]:
+        return check_cookie_source(v)
 
     @field_validator("url")
     @classmethod
@@ -176,6 +200,16 @@ def _update_job(job_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         return job.copy()
 
 
+def _prune_finished_jobs() -> None:
+    """Keep memory bounded on long sessions. Caller must hold jobs_lock."""
+    done = [j for j in jobs.values() if j["status"] in TERMINAL_STATUSES]
+    if len(done) <= MAX_FINISHED_JOBS:
+        return
+    done.sort(key=lambda j: j.get("finished_at") or 0)
+    for job in done[: len(done) - MAX_FINISHED_JOBS]:
+        jobs.pop(job["id"], None)
+
+
 # ---------------------------------------------------------------------------
 # Background download worker
 # ---------------------------------------------------------------------------
@@ -183,10 +217,16 @@ def _update_job(job_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
 def run_download_job(job_id: str, item: DownloadItem) -> None:
     """Worker task executed in the thread pool."""
     cancel_event = cancel_events.get(job_id) or threading.Event()
+    last_sent = {"status": None, "at": 0.0}
 
     def on_progress(p: DownloadProgress) -> None:
         if p.status in TERMINAL_STATUSES:
             return  # final state is published below with extra fields
+        # yt-dlp fires its hook many times per second; throttle the WebSocket traffic.
+        now = time.monotonic()
+        if p.status == last_sent["status"] and now - last_sent["at"] < PROGRESS_INTERVAL:
+            return
+        last_sent.update(status=p.status, at=now)
         updated = _update_job(
             job_id,
             title=p.title,
@@ -200,18 +240,7 @@ def run_download_job(job_id: str, item: DownloadItem) -> None:
         if updated:
             ConnectionManager.broadcast_sync({"type": "progress", "job": updated})
 
-    options = DownloadOptions(
-        url=item.url,
-        title=item.title,
-        mode=item.mode,
-        resolution=item.resolution,
-        audio_fmt=item.audio_fmt,
-        start_time=item.start_time,
-        end_time=item.end_time,
-        subtitles=item.subtitles,
-        subtitle_lang=item.subtitle_lang,
-        playlist_folder=item.playlist_folder,
-    )
+    options = DownloadOptions(**item.model_dump())
 
     try:
         if cancel_event.is_set():
@@ -273,7 +302,9 @@ async def get_system_status():
         "options": {
             "resolutions": list(core.RESOLUTIONS),
             "audio_formats": list(core.AUDIO_FORMATS),
+            "cookie_browsers": list(core.COOKIE_BROWSERS),
         },
+        "cookies_file": {"present": core.COOKIES_FILE.is_file(), "path": str(core.COOKIES_FILE)},
     }
 
 
@@ -283,7 +314,7 @@ async def fetch_info(req: UrlRequest):
     if not url:
         raise HTTPException(status_code=400, detail="URL cannot be empty")
     try:
-        info = await asyncio.to_thread(core.extract_info, url)
+        info = await asyncio.to_thread(core.extract_info, url, cookies=req.cookies)
     except Exception as e:
         return {"success": False, "error": str(e)}
     return {
@@ -310,18 +341,14 @@ async def queue_downloads(req: BatchDownloadRequest):
         raise HTTPException(status_code=400, detail="No items to download")
 
     queued: List[Dict[str, Any]] = []
+    with jobs_lock:
+        _prune_finished_jobs()
     for item in req.items:
         job_id = uuid.uuid4().hex[:8]
         job_data = {
+            **item.model_dump(exclude={"subtitles", "subtitle_lang"}),
             "id": job_id,
             "title": item.title or "Initializing...",
-            "url": item.url,
-            "mode": item.mode,
-            "resolution": item.resolution,
-            "audio_fmt": item.audio_fmt,
-            "start_time": item.start_time,
-            "end_time": item.end_time,
-            "playlist_folder": item.playlist_folder,
             "status": "queued",
             "percent": 0.0,
             "speed_str": "",

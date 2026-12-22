@@ -2,10 +2,12 @@
 """
 yt_cli_downloader.py
 Command-line front-end for YouTube Downloader Pro (built on downloader_core).
+Works with YouTube and every other site yt-dlp supports (Instagram, Facebook, TikTok, X…).
 
 Interactive:       python yt_cli_downloader.py
 Non-interactive:   python yt_cli_downloader.py URL [--audio mp3] [--res 720p]
                        [--start 1:30 --end 3:00] [--subs] [--items 1,3,5-7]
+                       [--cookies-from-browser firefox | --cookies cookies.txt]
 Web UI:            python yt_cli_downloader.py --web
 Update yt-dlp:     python yt_cli_downloader.py --update
 """
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
@@ -128,12 +131,9 @@ def download_items(
         prefix = f"[{n}/{len(targets)}] " if len(targets) > 1 else ""
         print(Fore.CYAN + f"🔽 {prefix}{title}")
         printer = ProgressPrinter()
-        options = DownloadOptions(**{
-            **base_options.__dict__,
-            "url": target["url"],
-            "title": target.get("title"),
-            "playlist_folder": playlist_folder,
-        })
+        options = replace(base_options, url=target["url"], title=target.get("title"),
+                          playlist_item=target.get("playlist_item"),
+                          playlist_folder=playlist_folder)
         try:
             path = core.perform_download(options, progress_callback=printer)
             printer.done()
@@ -153,17 +153,28 @@ def run(args: argparse.Namespace, input_fn: Callable[[str], str] = input) -> int
     interactive = args.url is None
     print(Fore.CYAN + Style.BRIGHT + "\n===   YouTube Downloader Pro (CLI)   ===\n")
 
-    url = args.url or input_fn("Paste YouTube URL: ").strip()
+    url = args.url or input_fn("Paste URL (YouTube, Instagram, Facebook, TikTok, …): ").strip()
     if not url:
         print(Fore.RED + "❌ URL is required.")
         return 2
 
+    cookies: Optional[str] = args.cookies_from_browser or args.cookies
     print("🔎 Fetching information…")
-    try:
-        info = core.extract_info(url)
-    except Exception as e:
-        print(Fore.RED + f"❌ Could not read this URL: {e}")
-        return 1
+    while True:
+        try:
+            info = core.extract_info(url, cookies=cookies)
+            break
+        except Exception as e:
+            print(Fore.RED + f"❌ Could not read this URL: {e}")
+            if not (interactive and cookies is None and core.LOGIN_HINT in str(e)):
+                return 1
+            choice = ask("\nRetry with cookies from a logged-in browser?",
+                         ["Firefox", "Edge", "Chrome", "cookies.txt in the app folder", "Cancel"],
+                         input_fn)
+            if choice == "Cancel":
+                return 1
+            cookies = "file" if choice.startswith("cookies.txt") else choice.lower()
+            print("🔎 Retrying with cookies…")
 
     # Which items?
     if info.is_playlist:
@@ -195,7 +206,7 @@ def run(args: argparse.Namespace, input_fn: Callable[[str], str] = input) -> int
         playlist_folder: Optional[str] = info.title
     else:
         print(Fore.CYAN + f"\n🎬 {info.title}  ({info.duration_str}, {info.uploader})\n")
-        targets = [{"url": info.url, "title": info.title}]
+        targets = [{"url": info.url, "title": info.title, "playlist_item": None}]
         playlist_folder = None
 
     # Mode / quality
@@ -242,8 +253,9 @@ def run(args: argparse.Namespace, input_fn: Callable[[str], str] = input) -> int
         subtitles=bool(args.subs) and mode == "video",
         subtitle_lang=args.sub_lang,
         output_dir=Path(args.output) if args.output else None,
+        cookies=cookies,
     )
-    out_dir = core.resolve_output_dir(DownloadOptions(**{**base.__dict__, "playlist_folder": playlist_folder}))
+    out_dir = core.resolve_output_dir(replace(base, playlist_folder=playlist_folder))
     print(Fore.BLUE + f"\n📁 Output folder: {out_dir}\n")
 
     try:
@@ -268,7 +280,8 @@ def run(args: argparse.Namespace, input_fn: Callable[[str], str] = input) -> int
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="yt_cli_downloader.py",
-        description="YouTube Downloader Pro – CLI (yt-dlp + FFmpeg). "
+        description="YouTube Downloader Pro – CLI (yt-dlp + FFmpeg). Works with YouTube, "
+                    "Instagram, Facebook, TikTok, X and more. "
                     "Run without arguments for interactive mode.",
     )
     p.add_argument("url", nargs="?", help="Video or playlist URL (omit for interactive mode)")
@@ -281,6 +294,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sub-lang", default="en", help="Subtitle language (default: en)")
     p.add_argument("--items", help="Playlist items to download, e.g. 1,3,5-7 (default: all)")
     p.add_argument("-o", "--output", help="Custom output folder")
+    login = p.add_mutually_exclusive_group()
+    login.add_argument("--cookies-from-browser", metavar="BROWSER", type=str.lower,
+                       choices=core.COOKIE_BROWSERS,
+                       help="Use the login of a browser, needed for Instagram and private media "
+                            f"({', '.join(core.COOKIE_BROWSERS)}; firefox is most reliable on Windows)")
+    login.add_argument("--cookies", metavar="FILE",
+                       help="Netscape-format cookies.txt to use instead of a browser")
     p.add_argument("--web", action="store_true", help="Launch the Web UI instead")
     p.add_argument("--update", action="store_true", help="Upgrade yt-dlp and exit")
     return p

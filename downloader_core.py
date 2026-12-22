@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yt_dlp
+from yt_dlp.cookies import SUPPORTED_BROWSERS, CookieLoadError
 from yt_dlp.utils import DownloadCancelled, DownloadError, sanitize_filename
 
 # ---------------------------------------------------------------------------
@@ -50,6 +51,22 @@ AUDIO_FORMATS: Tuple[str, ...] = ("mp3", "m4a", "opus", "wav", "flac")
 MEDIA_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".wav", ".flac"}
 UNAVAILABLE_TITLES = {"[Private video]", "[Deleted video]"}
 
+# Cookies let yt-dlp act as a logged-in user (Instagram, private / age-restricted media).
+# "file" means a Netscape-format cookies.txt in the project folder (never committed).
+COOKIES_FILE = BASE_DIR / "cookies.txt"
+# Firefox first: Chromium browsers on Windows lock their cookie database while running
+# and Chrome encrypts it in a way yt-dlp cannot read (app-bound encryption).
+_BROWSER_ORDER = ("firefox", "edge", "chrome", "brave", "opera", "vivaldi", "chromium", "safari")
+COOKIE_BROWSERS: Tuple[str, ...] = tuple(dict.fromkeys(
+    b for b in (*_BROWSER_ORDER, *sorted(SUPPORTED_BROWSERS)) if b in SUPPORTED_BROWSERS
+))
+COOKIE_SOURCES: Tuple[str, ...] = ("file", *COOKIE_BROWSERS)
+LOGIN_HINT = (
+    "This site wants a logged-in session. Log in to it in your browser and pick that "
+    "browser under Cookies (Firefox is the most reliable on Windows), or save a "
+    "cookies.txt in the app folder."
+)
+
 # Used when the precise resolution chain fails (SABR / missing formats).
 FALLBACK_VIDEO_FORMAT = "bv*+ba/b"
 
@@ -59,7 +76,8 @@ USER_AGENT = (
 )
 
 __all__ = [
-    "AUDIO_DIR", "AUDIO_FORMATS", "BASE_DIR", "DownloadCancelled", "DownloadOptions",
+    "AUDIO_DIR", "AUDIO_FORMATS", "BASE_DIR", "COOKIE_BROWSERS", "COOKIE_SOURCES",
+    "COOKIES_FILE", "DownloadCancelled", "DownloadOptions",
     "DownloadProgress", "MediaInfo", "MODES", "RESOLUTIONS", "VIDEOS_DIR",
     "build_format_selector", "ensure_ffmpeg", "extract_info", "find_ffmpeg",
     "format_bytes", "format_hms", "format_seconds", "list_downloaded_media",
@@ -86,27 +104,37 @@ def find_ffmpeg() -> Optional[str]:
     return None
 
 
+WINDOWS_FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+
+
 def _install_ffmpeg() -> Optional[str]:
     system = platform.system()
     if system == "Linux" and shutil.which("apt-get"):
-        subprocess.check_call(["sudo", "apt-get", "update", "-y"])
-        subprocess.check_call(["sudo", "apt-get", "install", "-y", "ffmpeg"])
+        # "sudo -n" fails fast instead of blocking a background thread on a password prompt.
+        sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]  # type: ignore[attr-defined]
+        subprocess.check_call([*sudo, "apt-get", "update", "-y"])
+        subprocess.check_call([*sudo, "apt-get", "install", "-y", "ffmpeg"])
         return shutil.which("ffmpeg")
     if system == "Darwin" and shutil.which("brew"):
         subprocess.check_call(["brew", "install", "ffmpeg"])
         return shutil.which("ffmpeg")
     if system == "Windows":
         BIN_DIR.mkdir(exist_ok=True)
-        exe = BIN_DIR / "ffmpeg.exe"
-        url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
         with tempfile.TemporaryDirectory() as td:
             archive = Path(td) / "ffmpeg.zip"
-            urllib.request.urlretrieve(url, archive)  # stream to disk, not RAM
+            urllib.request.urlretrieve(WINDOWS_FFMPEG_URL, archive)  # stream to disk, not RAM
             with zipfile.ZipFile(archive) as zf:
-                member = next(m for m in zf.namelist() if m.endswith("/bin/ffmpeg.exe"))
-                with zf.open(member) as src, open(exe, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-        return str(exe)
+                # ffprobe is optional but lets yt-dlp's post-processors inspect streams properly.
+                for name in ("ffprobe.exe", "ffmpeg.exe"):  # ffmpeg last: its presence marks success
+                    member = next((m for m in zf.namelist() if m.endswith(f"/bin/{name}")), None)
+                    if member is None:
+                        continue
+                    tmp = Path(td) / name
+                    with zf.open(member) as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    shutil.move(str(tmp), BIN_DIR / name)  # never leave a half-written exe
+        exe = BIN_DIR / "ffmpeg.exe"
+        return str(exe) if exe.exists() else None
     return None
 
 
@@ -124,8 +152,9 @@ def ensure_ffmpeg() -> str:
                 print(f"Warning: Failed to auto-install FFmpeg: {exc}", file=sys.stderr)
         if path:
             bin_dir = str(Path(path).parent)
-            if bin_dir not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            current = os.environ.get("PATH", "")
+            if bin_dir not in current.split(os.pathsep):
+                os.environ["PATH"] = bin_dir + os.pathsep + current
             _ffmpeg_cache = path
             return path
         return "ffmpeg"
@@ -285,6 +314,10 @@ class DownloadOptions:
     playlist_folder: Optional[str] = None
     output_dir: Optional[Path] = None
     title: Optional[str] = None  # known title, shown before yt-dlp reports one
+    # 1-based position inside `url` when it is a multi-item post/album/playlist whose
+    # entries have no URL of their own (e.g. an Instagram carousel).
+    playlist_item: Optional[int] = None
+    cookies: Optional[str] = None  # see COOKIE_SOURCES, or a path to a cookies.txt
 
 
 @dataclass
@@ -324,15 +357,39 @@ class _YdlLogger:
 # Metadata extraction
 # ---------------------------------------------------------------------------
 
-def _entry_url(entry: Dict[str, Any]) -> Optional[str]:
-    url = entry.get("webpage_url")
-    if not url:
-        raw = entry.get("url")
-        if raw and str(raw).startswith("http"):
-            url = raw
-    if not url and entry.get("id"):
-        url = f"https://www.youtube.com/watch?v={entry['id']}"
-    return url
+def _is_youtube(*infos: Dict[str, Any]) -> bool:
+    for info in infos:
+        key = info.get("ie_key") or info.get("extractor_key") or ""
+        if key.lower().startswith("youtube"):
+            return True
+    return False
+
+
+def _url_key(url: str) -> str:
+    """Compare page URLs loosely: ignore scheme, "www.", query, fragment and trailing "/"."""
+    u = re.sub(r"^https?://(www\.)?", "", str(url).strip().lower())
+    return re.split(r"[?#]", u, maxsplit=1)[0].rstrip("/")
+
+
+def _entry_target(
+    entry: Dict[str, Any], parent: Dict[str, Any], parent_url: str, position: int
+) -> Tuple[str, Optional[int]]:
+    """
+    Return (url, playlist_item) for downloading one playlist entry.
+
+    An entry with its own page is downloaded from that URL. An entry without one (an
+    Instagram / Facebook carousel item, or a bare id from a non-YouTube site) is
+    downloaded as item `position` of the parent URL, rather than guessing a URL.
+    """
+    for key in ("webpage_url", "original_url", "url"):
+        value = entry.get(key)
+        if value and str(value).startswith(("http://", "https://")):
+            # A media-file URL (googlevideo, cdninstagram…) expires; only use page URLs.
+            if key != "url" or entry.get("_type") in ("url", "url_transparent"):
+                return str(value), None
+    if entry.get("id") and _is_youtube(entry, parent):
+        return f"https://www.youtube.com/watch?v={entry['id']}", None
+    return parent_url, position
 
 
 def _entry_thumbnail(entry: Dict[str, Any]) -> str:
@@ -342,44 +399,108 @@ def _entry_thumbnail(entry: Dict[str, Any]) -> str:
     return thumbs[-1].get("url", "") if thumbs else ""
 
 
-def extract_info(url: str, fetch_playlist_items: bool = False) -> MediaInfo:
+def cookie_options(cookies: Optional[str]) -> Dict[str, Any]:
     """
-    Extract metadata for a video or playlist.
+    Translate a cookie source into yt-dlp options: a browser name (see COOKIE_BROWSERS),
+    "file" for COOKIES_FILE, or a path to a Netscape-format cookies.txt.
+    """
+    if not cookies:
+        return {}
+    name = cookies.strip()
+    if name.lower() in COOKIE_BROWSERS:
+        return {"cookiesfrombrowser": (name.lower(),)}
+    path = COOKIES_FILE if name.lower() == "file" else Path(name).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Cookies file not found: {path}")
+    return {"cookiefile": str(path)}
+
+
+_LOGIN_MARKERS = ("login", "log in", "sign in", "cookies", "registered users", "authenticat")
+
+
+_COOKIE_FAILURE_MARKERS = ("cookie database", "decrypt", "dpapi", "cookies from", "keyring")
+_CHROMIUM = ("chrome", "edge", "brave", "opera", "vivaldi", "chromium", "whale")
+
+
+def _clean(message: str) -> str:
+    return re.sub(r"^(ERROR:\s*)+", "", str(message).strip())
+
+
+def _cookie_error(cookies: Optional[str], cause: Any) -> str:
+    message = f"Could not read cookies from '{cookies}': {_clean(cause)}"
+    if (cookies or "").lower() in _CHROMIUM:
+        message += ("\nOn Windows, Chromium browsers lock their cookies while open, and Chrome "
+                    "encrypts them so they cannot be read at all. Close the browser completely "
+                    "and retry, or use Firefox or a cookies.txt file instead.")
+    return message
+
+
+def _friendly_error(message: str, cookies: Optional[str]) -> str:
+    """Strip yt-dlp prefixes and explain cookie / login problems."""
+    message = _clean(message)
+    lowered = message.lower()
+    if cookies and any(k in lowered for k in _COOKIE_FAILURE_MARKERS):
+        return _cookie_error(cookies, message)
+    if not cookies and any(k in lowered for k in _LOGIN_MARKERS):
+        return f"{message}\n{LOGIN_HINT}"
+    return message
+
+
+def extract_info(
+    url: str, fetch_playlist_items: bool = False, cookies: Optional[str] = None
+) -> MediaInfo:
+    """
+    Extract metadata for a video or playlist from any site yt-dlp supports.
 
     Playlists are listed with flat extraction (fast) unless fetch_playlist_items=True,
     which resolves every entry fully (slow, but yields complete metadata).
     """
+    logger = _YdlLogger()
     ydl_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "ignoreerrors": True,
-        "logger": _YdlLogger(),
+        "logger": logger,
         "extract_flat": False if fetch_playlist_items else "in_playlist",
+        **cookie_options(cookies),
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except CookieLoadError as exc:
+        detail = logger.errors[-1] if logger.errors else (exc.__context__ or exc)
+        raise ValueError(_cookie_error(cookies, detail)) from exc
     if not info:
-        errors = ydl_opts["logger"].errors
-        detail = errors[-1] if errors else "Could not retrieve information for this URL."
-        raise ValueError(detail.replace("ERROR: ", ""))
+        detail = logger.errors[-1] if logger.errors else "Could not retrieve information for this URL."
+        raise ValueError(_friendly_error(detail, cookies))
 
     if info.get("_type") == "playlist" or "entries" in info:
+        parent_url = info.get("webpage_url") or url
+        parent_title = info.get("title") or "Playlist"
+        entries = [(i, e) for i, e in enumerate(info.get("entries") or [])
+                   if e and e.get("title") not in UNAVAILABLE_TITLES]
+        targets = [_entry_target(e, info, parent_url, i + 1) for i, e in entries]
+        # Carousel items often report the post itself as their page: such a URL (or one
+        # shared by several entries) cannot pick one item, so address them by position.
+        page_urls = [t[0] for t in targets]
+        parents = {_url_key(parent_url), _url_key(url)}
+        targets = [
+            (parent_url, i + 1) if item is None and (
+                _url_key(u) in parents or page_urls.count(u) > 1) else (u, item)
+            for (i, _), (u, item) in zip(entries, targets)
+        ]
         valid_entries = []
-        for i, entry in enumerate(info.get("entries") or []):
-            if not entry or not entry.get("title") or entry["title"] in UNAVAILABLE_TITLES:
-                continue
-            entry_url = _entry_url(entry)
-            if not entry_url:
-                continue
+        for (i, entry), (entry_url, item) in zip(entries, targets):
             duration = entry.get("duration") or 0
             valid_entries.append({
                 "index": i + 1,
                 "id": entry.get("id"),
-                "title": entry["title"],
+                "title": entry.get("title") or f"{parent_title} #{i + 1}",
                 "duration": duration,
                 "duration_str": format_seconds(duration),
                 "url": entry_url,
+                "playlist_item": item,
                 "thumbnail": _entry_thumbnail(entry),
                 "uploader": entry.get("uploader") or entry.get("channel") or "Unknown",
             })
@@ -506,6 +627,27 @@ def _locate_output(info: Dict[str, Any], ydl: yt_dlp.YoutubeDL, out_dir: Path) -
     return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
 
 
+def _fallback_opts(
+    opts: Dict[str, Any], message: str, is_audio: bool
+) -> Optional[Dict[str, Any]]:
+    """
+    Return relaxed yt-dlp options for a retry after a DownloadError, or None when no
+    fallback applies. Each fallback is applied at most once, so retries always end.
+    """
+    if opts.get("writesubtitles") and "subtitle" in message:
+        # Subtitle fetch failures (e.g. HTTP 429) should not kill the media download.
+        retry = {k: v for k, v in opts.items()
+                 if k not in ("writesubtitles", "writeautomaticsub", "subtitleslangs")}
+        retry["postprocessors"] = [
+            pp for pp in opts["postprocessors"] if pp["key"] != "FFmpegEmbedSubtitle"
+        ]
+        return retry
+    if (not is_audio and opts.get("format") != FALLBACK_VIDEO_FORMAT
+            and ("format" in message or "sabr" in message)):
+        return {**opts, "format": FALLBACK_VIDEO_FORMAT}
+    return None
+
+
 def perform_download(
     options: DownloadOptions,
     progress_callback: Optional[Callable[[DownloadProgress], None]] = None,
@@ -527,6 +669,7 @@ def perform_download(
         raise ValueError(f"Unsupported resolution '{options.resolution}'.")
     start_s, end_s = validate_time_range(options.start_time, options.end_time)
     trim = start_s is not None or end_s is not None
+    cookie_opts = cookie_options(options.cookies)  # raises ValueError for a missing file
 
     out_dir = resolve_output_dir(options)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -597,7 +740,7 @@ def perform_download(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "noplaylist": True,
+        "noplaylist": options.playlist_item is None,
         "logger": logger,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
@@ -607,9 +750,14 @@ def perform_download(
         "retry_sleep_functions": {"http": lambda n: 2 ** n},
         "restrictfilenames": True,
         "windowsfilenames": True,
-        "outtmpl": str(out_dir / f"%(title)s_{quality_tag}.%(ext)s"),
+        # The id keeps generic titles apart ("Video by instagram"); the title is capped
+        # in bytes so long Facebook captions stay inside Windows' path limit.
+        "outtmpl": str(out_dir / f"%(title).120B_%(id)s_{quality_tag}.%(ext)s"),
         "format": build_format_selector(options.mode, options.resolution),
+        **cookie_opts,
     }
+    if options.playlist_item is not None:
+        ydl_opts["playlist_items"] = str(options.playlist_item)
 
     if is_audio:
         ydl_opts["postprocessors"] = [{
@@ -633,8 +781,14 @@ def perform_download(
             info = ydl.extract_info(options.url, download=True)
         if not info:
             raise DownloadError(logger.errors[-1] if logger.errors else "No information returned")
-        if info.get("_type") == "playlist":
-            raise ValueError("Playlist URLs must be expanded into individual videos first.")
+        if info.get("_type") == "playlist" or "entries" in info:
+            if options.playlist_item is None:
+                raise ValueError("Playlist URLs must be expanded into individual videos first.")
+            entries = [e for e in info.get("entries") or [] if e]
+            if not entries:
+                raise DownloadError(logger.errors[-1] if logger.errors
+                                    else f"Item {options.playlist_item} could not be downloaded")
+            info = entries[0]
         return info, ydl
 
     def cleanup_temp() -> None:
@@ -647,31 +801,28 @@ def perform_download(
                         pass
 
     try:
-        try:
-            info, ydl = run(ydl_opts)
-        except DownloadError as first_err:
-            message = str(first_err).lower()
-            retry_opts = dict(ydl_opts)
-            if options.subtitles and "subtitle" in message:
-                # Subtitle fetch failures (e.g. HTTP 429) should not kill the media download.
-                for key in ("writesubtitles", "writeautomaticsub", "subtitleslangs"):
-                    retry_opts.pop(key, None)
-                retry_opts["postprocessors"] = [
-                    pp for pp in ydl_opts["postprocessors"] if pp["key"] != "FFmpegEmbedSubtitle"
-                ]
-            elif not is_audio and ("format" in message or "sabr" in message):
-                retry_opts["format"] = FALLBACK_VIDEO_FORMAT
-            else:
-                raise
-            check_cancel()
-            info, ydl = run(retry_opts)
+        attempt_opts = ydl_opts
+        while True:
+            try:
+                info, ydl = run(attempt_opts)
+                break
+            except DownloadError as err:
+                retry_opts = _fallback_opts(attempt_opts, str(err).lower(), is_audio)
+                if retry_opts is None:
+                    raise
+                check_cancel()
+                attempt_opts = retry_opts
     except DownloadCancelled:
         cleanup_temp()
         fail("cancelled", "Download cancelled by user")
         raise
+    except CookieLoadError as exc:
+        message = _cookie_error(options.cookies, logger.errors[-1] if logger.errors else exc)
+        fail("error", message)
+        raise RuntimeError(message) from exc
     except DownloadError as exc:
         cleanup_temp()
-        message = str(exc).replace("ERROR: ", "").strip()
+        message = _friendly_error(str(exc), options.cookies)
         fail("error", f"Download failed: {message}")
         raise RuntimeError(message) from exc
     except ValueError as exc:

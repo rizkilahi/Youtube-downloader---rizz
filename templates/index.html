@@ -239,6 +239,13 @@
       animation: sweep 1.2s ease-in-out infinite;
     }
     @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+    .login-row {
+      max-width: 720px; margin: 12px auto 0;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 10px;
+    }
+    .login-row .label { display: inline-flex; align-items: center; gap: 6px; }
+    .login-row select.field { width: auto; padding: 7px 30px 7px 10px; font-size: 12px; }
+    .login-row .hint { margin: 0; }
     .alert {
       max-width: 720px; margin: 18px auto 0; padding: 12px 14px;
       border: 1px solid rgba(255, 111, 97, .45); border-radius: 10px;
@@ -246,6 +253,7 @@
       font: 400 12.5px/1.5 var(--font-mono); text-align: left;
       display: flex; gap: 10px; align-items: flex-start;
     }
+    .alert > div { white-space: pre-line; }
 
     /* ---------- Monitor stage ---------- */
     .stage { padding: 30px 0 10px; }
@@ -371,7 +379,10 @@
     .bar.error > i { background: var(--err); }
     .bar.cancelled > i { background: var(--dim); }
     .job-foot { display: flex; justify-content: space-between; font: 400 11px/1 var(--font-mono); color: var(--dim); min-height: 11px; }
-    .job-err { font: 400 11.5px/1.5 var(--font-mono); color: var(--err); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .job-err {
+      font: 400 11.5px/1.5 var(--font-mono); color: var(--err); white-space: pre-line; overflow: hidden;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    }
 
     .library { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
     .card {
@@ -482,15 +493,15 @@
     <main>
       <!-- Hero / URL scan -->
       <section class="hero" id="scan">
-        <div class="eyebrow">[ Video ] &nbsp;[ Shorts ] &nbsp;[ Playlist ] &nbsp;[ Audio ]</div>
+        <div class="eyebrow">[ YouTube ] &nbsp;[ Instagram ] &nbsp;[ Facebook ] &nbsp;[ TikTok ] &nbsp;[ X ] &nbsp;[ +1000 sites ]</div>
         <h1 class="display">Capture</h1>
-        <p class="lead">Paste a YouTube link. Scan it, pick a format, trim if you like. It lands in your local folder.</p>
+        <p class="lead">Paste a link from YouTube, Instagram, Facebook, TikTok, X and more. Scan it, pick a format, trim if you like. It lands in your local folder.</p>
 
         <form id="urlForm" class="scan-bar" onsubmit="handleFetchInfo(event)">
           <div class="input-wrap">
             <i data-lucide="link-2"></i>
             <input type="text" id="urlInput" class="field" autocomplete="off" spellcheck="false"
-                   placeholder="https://www.youtube.com/watch?v=…" required>
+                   placeholder="https://… (YouTube, Instagram, Facebook, TikTok…)" required>
           </div>
           <button type="button" class="btn-outline" onclick="pasteFromClipboard()" title="Paste from clipboard">
             <i data-lucide="clipboard"></i> Paste
@@ -499,6 +510,14 @@
             <span class="lbl">Scan</span><span class="arr"><i data-lucide="arrow-right"></i></span>
           </button>
         </form>
+
+        <div class="login-row">
+          <label class="label" for="cookieSelect"><i data-lucide="key-round"></i> Login</label>
+          <select id="cookieSelect" class="field" onchange="saveCookieChoice()">
+            <option value="">None · public media</option>
+          </select>
+          <span class="hint">Instagram &amp; private posts need cookies from a browser where you are logged in.</span>
+        </div>
 
         <div id="fetchLoader" class="scanning hidden" role="status">
           <span class="label">Scanning signal…</span>
@@ -724,10 +743,30 @@
         const data = await (await fetch('/api/system')).json();
         $('ffmpegText').textContent = data.ffmpeg && data.ffmpeg.available ? 'FFmpeg ready' : 'FFmpeg missing';
         if (data.yt_dlp) $('ytdlpText').textContent = `yt-dlp ${data.yt_dlp.version}`;
+        populateCookieSelect(data);
       } catch (e) {
         console.warn('Could not check system:', e);
       }
     }
+
+    // ---------------------------------------------------------------- login cookies
+    const COOKIE_KEY = 'ytdl.cookies';
+    function populateCookieSelect(system) {
+      const sel = $('cookieSelect');
+      const names = { firefox: 'Firefox · recommended', edge: 'Edge · close it first', chrome: 'Chrome · often blocked' };
+      ((system.options && system.options.cookie_browsers) || []).forEach(b => {
+        sel.add(new Option(names[b] || b.charAt(0).toUpperCase() + b.slice(1), b));
+      });
+      const file = system.cookies_file || {};
+      const opt = new Option(file.present ? 'cookies.txt · app folder' : 'cookies.txt · not found', 'file');
+      opt.disabled = !file.present;
+      opt.title = file.path || '';
+      sel.add(opt);
+      const saved = localStorage.getItem(COOKIE_KEY) || '';
+      if ([...sel.options].some(o => o.value === saved && !o.disabled)) sel.value = saved;
+    }
+    function saveCookieChoice() { localStorage.setItem(COOKIE_KEY, $('cookieSelect').value); }
+    const cookieChoice = () => $('cookieSelect').value || null;
 
     function initWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -750,12 +789,13 @@
 
     function handleWebSocketMessage(msg) {
       if (msg.type === 'init' || msg.type === 'queued') {
+        if (msg.type === 'init') jobsMap.clear(); // (re)connect: server state is the truth
         (msg.jobs || []).forEach(j => jobsMap.set(j.id, j));
         renderQueue();
       } else if (['progress', 'finished', 'error', 'cancelled'].includes(msg.type) && msg.job) {
         jobsMap.set(msg.job.id, msg.job);
         renderQueue();
-        if (msg.type === 'finished') { showToast(`✓ Saved: ${msg.job.title}`); fetchHistory(); }
+        if (msg.type === 'finished') { showToast(`✓ Saved: ${msg.job.title}`); scheduleHistoryRefresh(); }
         else if (msg.type === 'error') showToast(`✕ Failed: ${msg.job.title || 'download'}`);
         else if (msg.type === 'cancelled') showToast(`■ Cancelled: ${msg.job.title || 'download'}`);
       } else if (msg.type === 'cleared') {
@@ -777,7 +817,8 @@
 
       try {
         const res = await fetch('/api/info', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url })
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, cookies: cookieChoice() })
         });
         const data = await res.json();
         if (!res.ok || !data.success) throw new Error(apiErrorMessage(data, 'Failed to inspect URL.'));
@@ -786,6 +827,7 @@
       } catch (err) {
         $('fetchErrorMsg').textContent = err.message;
         $('fetchError').classList.remove('hidden');
+        if (!cookieChoice() && /logged-in session/.test(err.message)) $('cookieSelect').focus();
       } finally {
         $('fetchLoader').classList.add('hidden');
         $('fetchBtn').disabled = false;
@@ -814,7 +856,7 @@
           item.className = 'pl-item';
           item.dataset.pos = i;
           item.innerHTML = `
-            <input type="checkbox" checked class="pl-checkbox" data-url="${escapeHtml(entry.url)}" data-title="${escapeHtml(entry.title)}" onchange="updateSelectedCount()">
+            <input type="checkbox" checked class="pl-checkbox" data-url="${escapeHtml(entry.url)}" data-item="${escapeHtml(entry.playlist_item ?? '')}" data-title="${escapeHtml(entry.title)}" onchange="updateSelectedCount()">
             <span class="idx">${pad(entry.index)}</span>
             <span class="ttl" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
             <span class="dur">${escapeHtml(entry.duration_str)}</span>`;
@@ -921,6 +963,7 @@
         subtitles: $('subtitleCheck').checked,
         start_time: isTrim ? $('trimStart').value.trim() || null : null,
         end_time: isTrim ? $('trimEnd').value.trim() || null : null,
+        cookies: cookieChoice(),
       };
 
       let items;
@@ -933,6 +976,7 @@
         }
         items = picked.map(cb => ({
           ...common, url: cb.dataset.url, title: cb.dataset.title || '', playlist_folder: currentMediaInfo.title,
+          playlist_item: cb.dataset.item ? Number(cb.dataset.item) : null,
         }));
       } else {
         items = [{ ...common, url: currentMediaInfo.url, title: currentMediaInfo.title, playlist_folder: null }];
@@ -973,6 +1017,7 @@
       list.querySelectorAll('.job').forEach(el => { if (!jobsMap.has(el.dataset.jobId)) el.remove(); });
       $('emptyQueueNotice').classList.toggle('hidden', jobs.length > 0);
 
+      let iconsDirty = false;
       jobs.forEach((job, pos) => {
         let el = list.querySelector(`.job[data-job-id="${CSS.escape(job.id)}"]`);
         if (!el) {
@@ -991,7 +1036,7 @@
           ? `<span class="tag">✂ ${escapeHtml(job.start_time || '0:00')}–${escapeHtml(job.end_time || 'end')}</span>` : '';
         const folder = job.playlist_folder ? `<span class="tag">${escapeHtml(job.playlist_folder)}</span>` : '';
 
-        el.innerHTML = `
+        const html = `
           <div class="job-top">
             <div style="min-width:0">
               <div class="job-meta">
@@ -1014,8 +1059,13 @@
             <span>${job.eta_str ? 'ETA ' + escapeHtml(job.eta_str) : ''}</span>
           </div>
           ${status === 'error' ? `<div class="job-err" title="${escapeHtml(job.error_msg)}">${escapeHtml(job.error_msg || 'Download failed')}</div>` : ''}`;
+        if (el._html !== html) { // skip untouched jobs: progress updates arrive several times a second
+          el.innerHTML = html;
+          el._html = html;
+          iconsDirty = true;
+        }
       });
-      lucide.createIcons();
+      if (iconsDirty) lucide.createIcons();
     }
 
     async function cancelJob(jobId) {
@@ -1041,6 +1091,12 @@
     }
 
     // ---------------------------------------------------------------- library
+    let historyTimer = null;
+    function scheduleHistoryRefresh() { // a finishing playlist should not fire one request per item
+      clearTimeout(historyTimer);
+      historyTimer = setTimeout(fetchHistory, 600);
+    }
+
     async function fetchHistory() {
       try {
         const data = await (await fetch('/api/history')).json();
@@ -1100,7 +1156,7 @@
         if (!confirm(`Delete "${name}" from disk? This cannot be undone.`)) return;
         try {
           const res = await fetch(url, { method: 'DELETE' });
-          const data = await res.json();
+          const data = await res.json().catch(() => null);
           if (res.ok) { showToast(`Deleted: ${name}`); fetchHistory(); }
           else showToast(`✕ ${apiErrorMessage(data, 'Could not delete file')}`);
         } catch (err) {
