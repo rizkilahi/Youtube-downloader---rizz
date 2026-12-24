@@ -425,3 +425,16 @@ def test_fallback_not_repeated():
     assert core._fallback_opts(opts, "requested format is not available", is_audio=False) is None
     assert core._fallback_opts({"format": "x"}, "format", is_audio=True) is None
     assert core._fallback_opts({"format": "x"}, "video unavailable", is_audio=False) is None
+
+
+def test_error_messages_are_cleaned():
+    raw = ("\x1b[0;31mERROR:\x1b[0m [Site] abc: Unable to download webpage: [SSL: "
+           "CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate "
+           "is not valid for 'www.example.com'. (_ssl.c:1082); please report this issue on "
+           "https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue "
+           "template. Confirm you are on the latest version using yt-dlp -U")
+    msg = core._friendly_error(raw, cookies=None)
+    assert msg.startswith("[Site] abc: Unable to download webpage")
+    assert "\x1b" not in msg and "please report" not in msg and "yt-dlp -U" not in msg
+    assert msg.endswith(core.NETWORK_BLOCK_HINT)
+    assert core._friendly_error("\x1b[0;31mERROR:\x1b[0m Video unavailable", None) == "Video unavailable"

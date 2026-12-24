@@ -422,8 +422,20 @@ _COOKIE_FAILURE_MARKERS = ("cookie database", "decrypt", "dpapi", "cookies from"
 _CHROMIUM = ("chrome", "edge", "brave", "opera", "vivaldi", "chromium", "whale")
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# yt-dlp's "please report this issue" boilerplate is addressed to developers, not users.
+_REPORT_RE = re.compile(r";?\s*please report this issue on\s+https?://\S+.*$", re.I | re.S)
+NETWORK_BLOCK_HINT = (
+    "The connection to this site was intercepted (its certificate belongs to another host). "
+    "This usually means the site is blocked by your internet provider or network firewall."
+)
+
+
 def _clean(message: str) -> str:
-    return re.sub(r"^(ERROR:\s*)+", "", str(message).strip())
+    """Make a yt-dlp message readable: no colour codes, prefixes or bug-report boilerplate."""
+    text = _ANSI_RE.sub("", str(message)).strip()
+    text = re.sub(r"^(ERROR:\s*)+", "", text)
+    return _REPORT_RE.sub("", text).strip()
 
 
 def _cookie_error(cookies: Optional[str], cause: Any) -> str:
@@ -443,6 +455,8 @@ def _friendly_error(message: str, cookies: Optional[str]) -> str:
         return _cookie_error(cookies, message)
     if not cookies and any(k in lowered for k in _LOGIN_MARKERS):
         return f"{message}\n{LOGIN_HINT}"
+    if "hostname mismatch" in lowered:
+        return f"{message}\n{NETWORK_BLOCK_HINT}"
     return message
 
 
