@@ -438,3 +438,126 @@ def test_error_messages_are_cleaned():
     assert "\x1b" not in msg and "please report" not in msg and "yt-dlp -U" not in msg
     assert msg.endswith(core.NETWORK_BLOCK_HINT)
     assert core._friendly_error("\x1b[0;31mERROR:\x1b[0m Video unavailable", None) == "Video unavailable"
+
+
+# --- dependencies: JS runtime, solver, yt-dlp freshness ----------------------------
+
+@pytest.fixture
+def fresh_runtime_cache():
+    core.reset_js_runtime_cache()
+    yield
+    core.reset_js_runtime_cache()
+
+
+def test_find_js_runtime_prefers_supported_versions(monkeypatch, fresh_runtime_cache):
+    paths = {"deno": [], "node": ["C:/old/node.exe", "C:/new/node.exe"], "bun": ["bun"]}
+    versions = {"C:/old/node.exe": (20, 11, 0), "C:/new/node.exe": (24, 1, 0), "bun": (1, 3, 0)}
+    monkeypatch.setattr(core, "_runtime_candidates", lambda name: paths[name])
+    monkeypatch.setattr(core, "_runtime_version", lambda path, pattern: versions.get(path))
+    # Node 20 is below yt-dlp's minimum (22) and must be skipped.
+    assert core.find_js_runtime() == {"name": "node", "path": "C:/new/node.exe", "version": "24.1.0"}
+
+
+def test_find_js_runtime_none(monkeypatch, fresh_runtime_cache):
+    monkeypatch.setattr(core, "_runtime_candidates", lambda name: [])
+    assert core.find_js_runtime() is None
+
+
+def test_js_runtime_options(monkeypatch):
+    monkeypatch.setattr(core, "find_js_runtime", lambda: {"name": "deno", "path": "D:/deno.exe", "version": "2.9"})
+    monkeypatch.setattr(core, "has_ejs", lambda: True)
+    assert core.js_runtime_options() == {"js_runtimes": {"deno": {"path": "D:/deno.exe"}}}
+    monkeypatch.setattr(core, "find_js_runtime", lambda: None)
+    monkeypatch.setattr(core, "has_ejs", lambda: False)
+    # Without the solver package, yt-dlp may fetch it from its official GitHub.
+    assert core.js_runtime_options() == {"remote_components": ["ejs:github"]}
+
+
+def test_download_options_use_js_runtime_and_no_forced_user_agent(media_dirs, monkeypatch):
+    """Regression: a stale forced Chrome UA is a classic cause of YouTube HTTP 403."""
+    monkeypatch.setattr(core, "js_runtime_options", lambda: {"js_runtimes": {"node": {"path": "n"}}})
+    monkeypatch.setattr(core, "ensure_ffmpeg", lambda: "ffmpeg")
+    FakeYDL.result = None
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", FakeYDL)
+    with pytest.raises(RuntimeError):
+        core.perform_download(DownloadOptions(url="u"))
+    assert "user_agent" not in FakeYDL.last_opts
+    assert FakeYDL.last_opts["js_runtimes"] == {"node": {"path": "n"}}
+    with pytest.raises(ValueError):
+        core.extract_info("u")
+    assert FakeYDL.last_opts["js_runtimes"] == {"node": {"path": "n"}}
+
+
+def _healthy(monkeypatch, version="2026.12.12", today=(2026, 12, 25)):
+    from datetime import date as real_date
+
+    class FakeDate(real_date):
+        @classmethod
+        def today(cls):
+            return real_date(*today)
+
+    monkeypatch.setattr(core, "date", FakeDate)
+    monkeypatch.setattr(core.yt_dlp.version, "__version__", version)
+    monkeypatch.setattr(core, "_installed_yt_dlp_version", lambda: version)
+    monkeypatch.setattr(core, "find_js_runtime", lambda: {"name": "deno", "path": "d", "version": "2.9"})
+    monkeypatch.setattr(core, "has_ejs", lambda: True)
+    monkeypatch.setattr(core, "find_ffmpeg", lambda: "ffmpeg")
+
+
+def test_dependency_status_healthy(monkeypatch):
+    _healthy(monkeypatch)
+    st = core.dependency_status()
+    assert st["ok"] and st["problems"] == [] and st["yt_dlp"]["age_days"] == 13
+
+
+def test_dependency_status_reports_problems(monkeypatch):
+    _healthy(monkeypatch, version="2026.08.19")
+    monkeypatch.setattr(core, "find_js_runtime", lambda: None)
+    monkeypatch.setattr(core, "has_ejs", lambda: False)
+    st = core.dependency_status()
+    assert st["yt_dlp"]["outdated"] and not st["ok"]
+    text = " ".join(st["problems"])
+    assert "days old" in text and "JavaScript runtime" in text and "yt-dlp-ejs" in text
+
+
+def test_ensure_dependencies_updates_only_when_needed(monkeypatch):
+    _healthy(monkeypatch)
+    calls = []
+    monkeypatch.setattr(core, "update_yt_dlp", lambda: calls.append(1) or True)
+    core.ensure_dependencies(log=lambda m: None)
+    assert calls == []  # healthy: no pip run
+    monkeypatch.setattr(core, "find_js_runtime", lambda: None)
+    core.ensure_dependencies(log=lambda m: None)
+    assert calls == [1]
+    core.ensure_dependencies(auto_install=False, log=lambda m: None)
+    assert calls == [1]
+
+
+def test_prepare_environment_restarts_once_after_update(monkeypatch):
+    _healthy(monkeypatch)
+    monkeypatch.setattr(core, "_installed_yt_dlp_version", lambda: "2026.12.20")  # pip upgraded
+    monkeypatch.delenv("YTDL_RESTARTED", raising=False)
+    launched = []
+    monkeypatch.setattr(core.subprocess, "call", lambda cmd, env=None: launched.append(env) or 0)
+    with pytest.raises(SystemExit):
+        core.prepare_environment(log=lambda m: None)
+    assert launched[0]["YTDL_RESTARTED"] == "1"
+    # The restarted child never restarts again (no loop), it only warns.
+    monkeypatch.setenv("YTDL_RESTARTED", "1")
+    logs = []
+    core.prepare_environment(log=logs.append)
+    assert len(launched) == 1 and any("restart" in m for m in logs)
+
+
+def test_forbidden_error_gets_update_hint():
+    msg = core._friendly_error("ERROR: unable to download video data: HTTP Error 403: Forbidden", None)
+    assert msg.startswith("unable to download video data") and msg.endswith(core.FORBIDDEN_HINT)
+
+
+def test_restart_not_triggered_by_version_spelling(monkeypatch):
+    """Regression: pip's "2026.8.19" vs yt-dlp's "2026.08.19" looked like an upgrade."""
+    _healthy(monkeypatch, version="2026.12.02")
+    monkeypatch.setattr(core, "_installed_yt_dlp_version", lambda: "2026.12.2")
+    assert core.dependency_status()["restart_required"] is False
+    monkeypatch.setattr(core, "_installed_yt_dlp_version", lambda: "2026.12.12")
+    assert core.dependency_status()["restart_required"] is True

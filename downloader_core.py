@@ -7,17 +7,20 @@ Powers both the CLI (yt_cli_downloader.py) and the Web UI (app.py).
 from __future__ import annotations
 
 import glob
+import importlib.util
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -70,10 +73,19 @@ LOGIN_HINT = (
 # Used when the precise resolution chain fails (SABR / missing formats).
 FALLBACK_VIDEO_FORMAT = "bv*+ba/b"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
+# No custom User-Agent on purpose: yt-dlp picks the one each YouTube client expects, and a
+# forced (stale) browser UA is a classic cause of "HTTP Error 403: Forbidden".
+
+# YouTube needs a JavaScript runtime plus the yt-dlp-ejs solver scripts to unlock its
+# signature / "n" challenges; without them downloads fail with HTTP 403 or lose formats.
+# Order = preference. Minimum versions mirror yt-dlp's own requirements.
+_JS_RUNTIME_SPECS: Dict[str, Tuple[str, Tuple[int, ...]]] = {
+    "deno": (r"deno (\d+(?:\.\d+)*)", (2, 3, 0)),
+    "node": (r"v(\d+(?:\.\d+)*)", (22, 0, 0)),
+    "bun": (r"(\d+(?:\.\d+)*)", (1, 2, 11)),
+}
+YT_DLP_MAX_AGE_DAYS = 60  # YouTube changes often; older yt-dlp builds start failing
+YT_DLP_PACKAGE = "yt-dlp[default,deno]"  # default pulls yt-dlp-ejs, deno ships a JS runtime
 
 __all__ = [
     "AUDIO_DIR", "AUDIO_FORMATS", "BASE_DIR", "COOKIE_BROWSERS", "COOKIE_SOURCES",
@@ -82,6 +94,7 @@ __all__ = [
     "build_format_selector", "ensure_ffmpeg", "extract_info", "find_ffmpeg",
     "format_bytes", "format_hms", "format_seconds", "list_downloaded_media",
     "normalize_time", "open_folder", "parse_time", "perform_download",
+    "dependency_status", "ensure_dependencies", "find_js_runtime", "prepare_environment",
     "update_yt_dlp", "validate_time_range",
 ]
 
@@ -173,16 +186,173 @@ def make_console_safe() -> None:
 
 
 def update_yt_dlp() -> bool:
-    """Upgrade yt-dlp to the latest version via pip."""
+    """Upgrade yt-dlp together with its YouTube solver scripts and the Deno runtime."""
+    base = [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet",
+            "--disable-pip-version-check", "--no-warn-script-location", YT_DLP_PACKAGE]
+    for cmd in (base, base + ["--user"]):  # --user when site-packages is not writable
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if result.returncode == 0:
+            reset_js_runtime_cache()
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# JavaScript runtime & dependency health (needed for YouTube)
+# ---------------------------------------------------------------------------
+
+_js_lock = threading.Lock()
+_js_cache: Dict[str, Any] = {}
+
+
+def _runtime_candidates(name: str) -> List[str]:
+    """Possible executables for a runtime, including pip-installed ones off PATH."""
+    found: List[str] = []
+    if name == "deno":
+        try:
+            import deno  # the "deno" PyPI package bundles the binary
+
+            found.append(deno.find_deno_bin())
+        except Exception:
+            pass
+    if shutil.which(name):
+        found.append(shutil.which(name))  # type: ignore[arg-type]
+    exe = name + (sysconfig.get_config_var("EXE") or "")
+    for scheme in (None, f"{os.name}_user"):  # yt-dlp itself only checks the first
+        try:
+            scripts = sysconfig.get_path("scripts", scheme) if scheme else sysconfig.get_path("scripts")
+        except KeyError:
+            continue
+        if scripts and os.path.isfile(os.path.join(scripts, exe)):
+            found.append(os.path.join(scripts, exe))
+    return list(dict.fromkeys(found))
+
+
+def _runtime_version(path: str, pattern: str) -> Optional[Tuple[int, ...]]:
     try:
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return True
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(pattern, (out.stdout or "").strip())
+    return tuple(int(x) for x in match.group(1).split(".")) if match else None
+
+
+def find_js_runtime() -> Optional[Dict[str, str]]:
+    """Return {"name", "path", "version"} of the first supported JS runtime, or None."""
+    with _js_lock:
+        if "runtime" not in _js_cache:
+            _js_cache["runtime"] = None
+            for name, (pattern, minimum) in _JS_RUNTIME_SPECS.items():
+                for path in _runtime_candidates(name):
+                    version = _runtime_version(path, pattern)
+                    if version and version >= minimum:
+                        _js_cache["runtime"] = {
+                            "name": name, "path": path, "version": ".".join(map(str, version))}
+                        break
+                if _js_cache["runtime"]:
+                    break
+        return _js_cache["runtime"]
+
+
+def reset_js_runtime_cache() -> None:
+    with _js_lock:
+        _js_cache.clear()
+
+
+def has_ejs() -> bool:
+    return importlib.util.find_spec("yt_dlp_ejs") is not None
+
+
+def js_runtime_options() -> Dict[str, Any]:
+    """yt-dlp options that let it solve YouTube's JavaScript challenges."""
+    opts: Dict[str, Any] = {}
+    runtime = find_js_runtime()
+    if runtime:
+        opts["js_runtimes"] = {runtime["name"]: {"path": runtime["path"]}}
+    if not has_ejs():
+        # Solver scripts not installed: let yt-dlp fetch them from its official GitHub.
+        opts["remote_components"] = ["ejs:github"]
+    return opts
+
+
+def _version_key(version: str) -> Tuple[int, ...]:
+    """Numeric version key: pip reports "2026.8.19" where yt-dlp says "2026.08.19"."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(version)))
+
+
+def _version_date(version: str) -> Optional[date]:
+    try:
+        y, m, d = (int(x) for x in version.split(".")[:3])
+        return date(y, m, d)
+    except (ValueError, TypeError):
+        return None
+
+
+def _installed_yt_dlp_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("yt-dlp")
     except Exception:
-        return False
+        return yt_dlp.version.__version__
+
+
+def dependency_status() -> Dict[str, Any]:
+    """Health of everything downloads depend on, with human-readable problems."""
+    loaded = yt_dlp.version.__version__
+    built = _version_date(loaded)
+    age = (date.today() - built).days if built else None
+    runtime = find_js_runtime()
+    ffmpeg = find_ffmpeg()
+    status: Dict[str, Any] = {
+        "yt_dlp": {"version": loaded, "age_days": age,
+                   "outdated": age is not None and age > YT_DLP_MAX_AGE_DAYS},
+        "ejs": has_ejs(),
+        "js_runtime": runtime,
+        "ffmpeg": ffmpeg,
+        # pip already installed a newer yt-dlp than the one this process imported
+        "restart_required": _version_key(_installed_yt_dlp_version()) > _version_key(loaded),
+    }
+    problems = []
+    if status["yt_dlp"]["outdated"]:
+        problems.append(f"yt-dlp {loaded} is {age} days old; YouTube downloads may fail (HTTP 403).")
+    if not runtime:
+        problems.append("No JavaScript runtime (Deno 2.3+, Node 22+ or Bun): YouTube may fail with HTTP 403.")
+    if not status["ejs"]:
+        problems.append("yt-dlp-ejs (YouTube challenge solver) is not installed; fetched from GitHub instead.")
+    if not ffmpeg:
+        problems.append("FFmpeg not found; it will be installed on the first download.")
+    if status["restart_required"]:
+        problems.append("yt-dlp was updated; restart the app to use the new version.")
+    status["problems"] = problems
+    status["ok"] = not problems
+    return status
+
+
+def ensure_dependencies(
+    auto_install: bool = True, log: Callable[[str], None] = print
+) -> Dict[str, Any]:
+    """
+    Check the download stack and, when something YouTube needs is missing or yt-dlp is
+    stale, install/upgrade it with pip. Returns dependency_status() afterwards; its
+    "restart_required" flag says the process must restart to load the new yt-dlp.
+    """
+    status = dependency_status()
+    needs_update = (status["yt_dlp"]["outdated"] or not status["ejs"]
+                    or not status["js_runtime"])
+    if needs_update and auto_install and not status["restart_required"]:
+        log("Updating yt-dlp, its YouTube solver and the Deno runtime (one-time, may take a minute)…")
+        if update_yt_dlp():
+            status = dependency_status()
+            log("Dependencies updated.")
+        else:
+            log("Could not update automatically (offline or no permission). "
+                f"Run: python -m pip install --upgrade \"{YT_DLP_PACKAGE}\"")
+    return status
 
 
 def format_bytes(size: Optional[float]) -> str:
@@ -280,6 +450,22 @@ def open_folder(folder_path: Path | str) -> bool:
     except Exception as e:
         print(f"Failed to open folder: {e}", file=sys.stderr)
         return False
+
+
+def prepare_environment(log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """
+    Startup routine for the CLI and the web server: make sure the download stack is
+    ready, restart once if pip just upgraded yt-dlp, and report anything still missing.
+    """
+    restarted = os.environ.get("YTDL_RESTARTED") == "1"
+    status = ensure_dependencies(auto_install=not restarted, log=log)
+    if status["restart_required"] and not restarted:
+        log("Restarting to load the updated yt-dlp…")
+        env = {**os.environ, "YTDL_RESTARTED": "1"}
+        sys.exit(subprocess.call([sys.executable, *sys.argv], env=env))
+    for problem in status["problems"]:
+        log(f"Warning: {problem}")
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +611,11 @@ _CHROMIUM = ("chrome", "edge", "brave", "opera", "vivaldi", "chromium", "whale")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # yt-dlp's "please report this issue" boilerplate is addressed to developers, not users.
 _REPORT_RE = re.compile(r";?\s*please report this issue on\s+https?://\S+.*$", re.I | re.S)
+FORBIDDEN_HINT = (
+    "The site refused the download. For YouTube this almost always means yt-dlp is outdated "
+    "or its JavaScript solver is missing: restart the app (it updates itself) or run "
+    "\"python yt_cli_downloader.py --update\"."
+)
 NETWORK_BLOCK_HINT = (
     "The connection to this site was intercepted (its certificate belongs to another host). "
     "This usually means the site is blocked by your internet provider or network firewall."
@@ -457,6 +648,8 @@ def _friendly_error(message: str, cookies: Optional[str]) -> str:
         return f"{message}\n{LOGIN_HINT}"
     if "hostname mismatch" in lowered:
         return f"{message}\n{NETWORK_BLOCK_HINT}"
+    if "403" in lowered and "forbidden" in lowered:
+        return f"{message}\n{FORBIDDEN_HINT}"
     return message
 
 
@@ -476,6 +669,7 @@ def extract_info(
         "ignoreerrors": True,
         "logger": logger,
         "extract_flat": False if fetch_playlist_items else "in_playlist",
+        **js_runtime_options(),
         **cookie_options(cookies),
     }
 
@@ -758,7 +952,6 @@ def perform_download(
         "logger": logger,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
-        "user_agent": USER_AGENT,
         "extractor_retries": 3,
         "fragment_retries": 3,
         "retry_sleep_functions": {"http": lambda n: 2 ** n},
@@ -768,6 +961,7 @@ def perform_download(
         # in bytes so long Facebook captions stay inside Windows' path limit.
         "outtmpl": str(out_dir / f"%(title).120B_%(id)s_{quality_tag}.%(ext)s"),
         "format": build_format_selector(options.mode, options.resolution),
+        **js_runtime_options(),
         **cookie_opts,
     }
     if options.playlist_item is not None:

@@ -21,6 +21,7 @@ A modern, fast, and feature-rich video & audio downloader powered by **`yt-dlp`*
   - Download only a section (e.g. `00:01:30` to `00:03:00`). Either bound may be left empty: "from 1:30 to the end" or "from the start to 0:45".
 - **Subtitles**: fetch and embed English / auto-generated subtitles (a subtitle failure never blocks the video).
 - **Robust Fallbacks**: retries plus automatic format fallback for restricted (SABR) streams.
+- **Self-healing setup**: on start the app checks yt-dlp's age, YouTube's JavaScript challenge solver and a JS runtime, installs or updates whatever is missing, and restarts once to load it.
 
 ---
 
@@ -76,6 +77,19 @@ python yt_cli_downloader.py "https://www.youtube.com/playlist?list=..." --audio 
 | `--cookies FILE` | Use a Netscape-format `cookies.txt` instead |
 
 Run `--update` whenever downloads start failing; most breakages are fixed by a newer yt-dlp.
+
+### YouTube "HTTP Error 403: Forbidden"
+
+YouTube now hides its video URLs behind JavaScript challenges. yt-dlp solves them with
+**yt-dlp-ejs** plus a **JavaScript runtime** (Deno 2.3+, Node 22+ or Bun 1.2.11+). Without
+them, or with an old yt-dlp, downloads fail with HTTP 403. The app handles this itself:
+
+- `requirements.txt` installs `yt-dlp[default,deno]` (solver + a bundled Deno, no PATH setup needed).
+- `start_web.bat` upgrades yt-dlp on every launch.
+- On start, the CLI and web server upgrade anything missing or a yt-dlp older than 60 days,
+  then restart once. The web status bar shows the JS runtime in use, or a ⚠ with what is wrong.
+
+Manual fix: `python -m pip install --upgrade "yt-dlp[default,deno]"`, then restart.
 
 ---
 
@@ -151,4 +165,5 @@ Youtube-downloader---rizz/
 
 - **Python**: 3.9+ (Tested on Python 3.14)
 - **FFmpeg**: Automatically detected from system PATH or auto-downloaded into `bin/`
-- Dependencies listed in `requirements.txt`: `yt-dlp`, `fastapi`, `uvicorn[standard]`, `colorama`
+- Dependencies listed in `requirements.txt`: `yt-dlp[default,deno]`, `fastapi`, `uvicorn[standard]`, `colorama`
+- **JavaScript runtime** for YouTube: Deno is installed automatically with yt-dlp; Node 22+ or Bun are used if present

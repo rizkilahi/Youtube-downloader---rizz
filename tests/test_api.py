@@ -48,6 +48,8 @@ def test_system_status(client):
     data = r.json()
     assert data["yt_dlp"]["version"] == core.yt_dlp.version.__version__
     assert "1440p" in data["options"]["resolutions"]
+    deps = data["dependencies"]
+    assert {"yt_dlp", "js_runtime", "ejs", "problems", "ok"} <= set(deps)
 
 
 def test_no_wildcard_cors(client):

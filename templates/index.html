@@ -145,6 +145,7 @@
     .statusline span { display: inline-flex; align-items: center; gap: 6px; }
     .dot { width: 6px; height: 6px; border-radius: 50%; background: #e7b443; }
     .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .statusline .warn { color: var(--ember); cursor: help; }
 
     .eyebrow, .label {
       font: 500 11px/1.2 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
@@ -488,6 +489,7 @@
       <span><i id="wsStatusDot" class="dot"></i><span id="wsStatusText">Connecting…</span></span>
       <span id="ffmpegText">FFmpeg —</span>
       <span id="ytdlpText">yt-dlp —</span>
+      <span id="depsText">JS —</span>
     </div>
 
     <main>
@@ -743,10 +745,24 @@
         const data = await (await fetch('/api/system')).json();
         $('ffmpegText').textContent = data.ffmpeg && data.ffmpeg.available ? 'FFmpeg ready' : 'FFmpeg missing';
         if (data.yt_dlp) $('ytdlpText').textContent = `yt-dlp ${data.yt_dlp.version}`;
+        renderDependencies(data.dependencies);
         populateCookieSelect(data);
       } catch (e) {
         console.warn('Could not check system:', e);
       }
+    }
+
+    // YouTube needs a JS runtime + solver; surface anything missing instead of failing later.
+    function renderDependencies(deps) {
+      if (!deps) return;
+      const el = $('depsText');
+      const rt = deps.js_runtime;
+      const problems = deps.problems || [];
+      el.textContent = problems.length ? `⚠ ${problems.length} setup issue${problems.length > 1 ? 's' : ''}`
+        : (rt ? `JS ${rt.name} ${rt.version}` : 'JS —');
+      el.classList.toggle('warn', problems.length > 0);
+      el.title = problems.length ? problems.join('\n') : (rt ? rt.path : '');
+      if (problems.length) showToast(`⚠ ${problems[0]}`);
     }
 
     // ---------------------------------------------------------------- login cookies

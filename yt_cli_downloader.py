@@ -302,7 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--cookies", metavar="FILE",
                        help="Netscape-format cookies.txt to use instead of a browser")
     p.add_argument("--web", action="store_true", help="Launch the Web UI instead")
-    p.add_argument("--update", action="store_true", help="Upgrade yt-dlp and exit")
+    p.add_argument("--update", action="store_true",
+                   help="Upgrade yt-dlp, its YouTube solver and the Deno runtime, then exit")
     return p
 
 
@@ -311,11 +312,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     core.make_console_safe()
 
     if args.update:
-        print("💡 Updating yt-dlp…")
+        print("💡 Updating yt-dlp, its YouTube solver and the Deno runtime…")
         if core.update_yt_dlp():
-            print(Fore.GREEN + "✅ yt-dlp updated (restart to use the new version)")
+            print(Fore.GREEN + "✅ Updated (takes effect the next time you start the app)")
             return 0
-        print(Fore.RED + "❌ Could not update yt-dlp")
+        print(Fore.RED + f'❌ Could not update. Try: python -m pip install --upgrade "{core.YT_DLP_PACKAGE}"')
         return 1
 
     if args.web:
@@ -324,6 +325,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         start_server()
         return 0
 
+    core.prepare_environment(log=lambda msg: print(Fore.YELLOW + f"💡 {msg}"))
     if not core.find_ffmpeg():
         print("💡 FFmpeg not found – attempting automatic install…")
     core.ensure_ffmpeg()

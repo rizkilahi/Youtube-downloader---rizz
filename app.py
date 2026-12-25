@@ -295,7 +295,9 @@ async def serve_index():
 @app.get("/api/system")
 async def get_system_status():
     ffmpeg_path = await asyncio.to_thread(core.find_ffmpeg)
+    deps = await asyncio.to_thread(core.dependency_status)
     return {
+        "dependencies": deps,
         "ffmpeg": {"available": bool(ffmpeg_path), "path": ffmpeg_path},
         "yt_dlp": {"version": yt_dlp.version.__version__},
         "directories": {"audio": str(core.AUDIO_DIR), "videos": str(core.VIDEOS_DIR)},
@@ -478,6 +480,7 @@ def start_server(host: str = "127.0.0.1", port: int = 8000, open_in_browser: boo
     url = f"http://{host}:{free_port}"
 
     core.make_console_safe()
+    core.prepare_environment()  # installs/updates what YouTube needs; may restart once
     print(f"\n🚀 Starting YouTube Downloader Web UI on {url}")
     print("💡 Press Ctrl+C in terminal to stop the server\n")
 

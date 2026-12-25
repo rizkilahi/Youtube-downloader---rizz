@@ -1,4 +1,5 @@
-yt-dlp>=2026.01.01
+# [default] adds the YouTube challenge solver (yt-dlp-ejs); [deno] a JS runtime for it
+yt-dlp[default,deno]>=2026.12.12
 fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
 colorama>=0.4.6

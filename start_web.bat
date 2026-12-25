@@ -18,9 +18,16 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo [INFO] Checking Python dependencies...
-python -m pip install -r requirements.txt --quiet --disable-pip-version-check
+python -m pip install -r requirements.txt --quiet --disable-pip-version-check --no-warn-script-location
 if %ERRORLEVEL% NEQ 0 (
-    echo [WARN] Could not install/upgrade dependencies. Trying to start anyway...
+    echo [WARN] Could not install dependencies. Trying to start anyway...
+)
+
+rem YouTube changes often: keep yt-dlp, its challenge solver and Deno up to date.
+echo [INFO] Updating yt-dlp for the latest YouTube changes...
+python -m pip install --upgrade "yt-dlp[default,deno]" --quiet --disable-pip-version-check --no-warn-script-location
+if %ERRORLEVEL% NEQ 0 (
+    echo [WARN] Could not update yt-dlp ^(offline?^). Using the installed version.
 )
 
 echo.
